@@ -31,7 +31,7 @@ return {
     },
     styles = {
       notification = {
-        wo = {wrap = true} -- Wrap notifications
+        wo = {wrap = true}
       }
     }
   },
@@ -55,7 +55,6 @@ return {
       desc = "[/] Fuzzily search in current buffer",
     },
 
-    -- Grep en archivos abiertos
     {
       "<leader>s/",
       function()
@@ -64,7 +63,6 @@ return {
       desc = "[S]earch [/] in Open Files",
     },
 
-    -- Buscar en la configuración de Neovim
     {
       "<leader>sc",
       function()
@@ -73,16 +71,6 @@ return {
       desc = "[S]earch Neovim [C]onfig files",
     },
 
-    -- Grep solo en el archivo actual (Tu antiguo <leader>f)
-    {
-      "<leader>f",
-      function()
-        Snacks.picker.grep({ filter = { paths = { vim.fn.expand("%:p") } } })
-      end,
-      desc = "Grep in current file",
-    },
-
-    -- Lógica personalizada de archivos asociados (Tu antiguo <leader>po)
     {
       "<leader>po",
       function()
@@ -100,7 +88,6 @@ return {
       desc = "Notification History"
     },
 
-    --- Git keymaps
     {"<leader>gB", function() Snacks.gitbrowse() end, desc = "Git Browse"},
     {
       "<leader>gb",
