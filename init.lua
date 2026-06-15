@@ -69,23 +69,21 @@ require('lazy').setup {
 }
 
 
--- test_lsp.lua
-local client_id = vim.lsp.start({
-  name = 'docthor-lsp',
-  cmd = {'docthor-lsp'},
-  root_dir = vim.loop.cwd(), -- Intenta con vim.loop.cwd(),
-})
+-- docthor-lsp: project-level analysis LSP. Only start it when its binary is
+-- on PATH, so sessions without it don't error on every launch.
+if vim.fn.executable('docthor-lsp') == 1 then
+  vim.lsp.start({
+    name = 'docthor-lsp',
+    cmd = { 'docthor-lsp' },
+    root_dir = vim.uv.cwd(),
+  })
 
-if not client_id then
-  print("No se pudo iniciar el LSP")
-end
-
-vim.api.nvim_create_user_command('Docthor', function()
-    local clients = vim.lsp.get_active_clients({ name = 'docthor-lsp' })
-    for _, client in ipairs(clients) do
-        client.notify('workspace/executeAnalysis', {}) 
+  vim.api.nvim_create_user_command('Docthor', function()
+    for _, client in ipairs(vim.lsp.get_clients({ name = 'docthor-lsp' })) do
+      client:notify('workspace/executeAnalysis', {})
     end
-end, {})
+  end, {})
+end
 
 vim.diagnostic.config({
   virtual_text = true, -- Esto habilita el texto al final de la línea
