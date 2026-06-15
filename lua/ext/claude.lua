@@ -1041,6 +1041,83 @@ function M.speak_smart()
 end
 
 ---------------------------------------------------------------------------
+-- Speech to text — push-to-talk (mic via WSLg, whisper.cpp transcription)
+---------------------------------------------------------------------------
+
+M.stt_bin = vim.fn.expand("~/.local/share/whisper.cpp/build/bin/whisper-cli")
+M.stt_model = vim.fn.expand("~/.local/share/whisper.cpp/models/ggml-base.bin")
+M.stt_source = "default" -- pulse source (the WSLg microphone)
+local STT_WAV = "/tmp/nvim-stt.wav"
+local rec_job, rec_target
+
+local function stt_insert(text, target)
+  text = text and vim.trim(text) or ""
+  if text == "" then
+    return vim.notify("(no speech recognized)", vim.log.levels.WARN, { title = "Claude" })
+  end
+  if target.is_chat and vim.api.nvim_buf_is_valid(target.buf) then
+    local chan = vim.bo[target.buf].channel
+    if chan and chan > 0 then
+      vim.fn.chansend(chan, "\27[200~" .. text .. "\27[201~") -- into the chat input
+    end
+  elseif vim.api.nvim_buf_is_valid(target.buf) then
+    pcall(vim.api.nvim_buf_set_text, target.buf, target.row, target.col, target.row, target.col, { text })
+  end
+  vim.notify("📝 " .. text, vim.log.levels.INFO, { title = "Claude (dictated)" })
+end
+
+local function stt_transcribe(target)
+  vim.notify("⏳ Transcribing…", vim.log.levels.INFO, { title = "Claude" })
+  local out = {}
+  vim.fn.jobstart({ M.stt_bin, "-m", M.stt_model, "-f", STT_WAV, "-l", "auto", "-nt" }, {
+    on_stdout = function(_, data)
+      for _, l in ipairs(data) do
+        if l ~= "" then
+          out[#out + 1] = l
+        end
+      end
+    end,
+    on_exit = function()
+      local text = table.concat(out, " ")
+      text = vim.trim((text:gsub("%[[%u%s_]+%]", " "))) -- drop [BLANK_AUDIO], [ Silence ], …
+      vim.schedule(function()
+        stt_insert(text, target)
+      end)
+    end,
+  })
+end
+
+-- Push-to-talk: first press records the mic; second press stops, transcribes,
+-- and inserts at the cursor — or sends it to the chat if you're in one.
+function M.dictate()
+  if rec_job then
+    vim.fn.chansend(rec_job, "q") -- ask ffmpeg to finish; on_exit transcribes
+    return
+  end
+  if vim.fn.executable(M.stt_bin) == 0 then
+    return vim.notify("whisper-cli not found (build whisper.cpp)", vim.log.levels.WARN, { title = "Claude" })
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  local pos = vim.api.nvim_win_get_cursor(0)
+  rec_target = { buf = buf, is_chat = type(vim.b[buf].claude) == "table", row = pos[1] - 1, col = pos[2] }
+  rec_job = vim.fn.jobstart(
+    { "ffmpeg", "-y", "-loglevel", "error", "-f", "pulse", "-i", M.stt_source, "-ar", "16000", "-ac", "1", STT_WAV },
+    {
+      on_exit = function()
+        rec_job = nil
+        stt_transcribe(rec_target)
+      end,
+    }
+  )
+  if rec_job and rec_job > 0 then
+    vim.notify("🎙 Recording…  (<leader>aw to stop)", vim.log.levels.INFO, { title = "Claude" })
+  else
+    rec_job = nil
+    vim.notify("Could not start recording (ffmpeg / mic?)", vim.log.levels.WARN, { title = "Claude" })
+  end
+end
+
+---------------------------------------------------------------------------
 -- Wiring
 ---------------------------------------------------------------------------
 
@@ -1077,6 +1154,7 @@ function M.setup()
   map("n", "<leader>ap", M.speak_smart, { desc = "Cl[a]ude: s[p]eak (reply / file)" })
   map("x", "<leader>ap", M.speak_selection, { desc = "Cl[a]ude: s[p]eak selection" })
   map("n", "<leader>aq", M.stop_speak, { desc = "Cl[a]ude: stop speaking ([q]uiet)" })
+  map("n", "<leader>aw", M.dictate, { desc = "Cl[a]ude: dictate / push-to-talk ([w]rite)" })
 
   vim.api.nvim_create_user_command("ClaudePrune", function()
     M.prune()
