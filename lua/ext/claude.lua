@@ -2,12 +2,14 @@
 -- Max subscription via the CLI — no API keys).
 --
 --   <leader>ai  toggle a Claude panel in the current project (like lazygit)
+--   <leader>an  start a NEW Claude session here (a fresh panel each time)
 --   <leader>ac  continue the most recent conversation here
 --   <leader>as  fuzzy-pick ANY session across ALL projects, with a transcript
---               preview; resume the chosen one in its own cwd. Sessions that
---               are running right now are marked and protected (see below).
---   <leader>al  the "live" view: Claude panels open in THIS nvim (◉, jump to
---               them) plus sessions running elsewhere e.g. tmux (●, fork-safe).
+--               preview; resume the chosen one in its own cwd. Live sessions
+--               are marked (◉ here / ● elsewhere) and protected from being
+--               duplicated; <c-x> or dd deletes the selected session(s).
+--   <leader>al  jump between Claude panels open in THIS nvim (the live ones
+--               you can actually navigate to)
 --
 -- A session is one append-only JSONL transcript under ~/.claude/projects. Two
 -- `claude` processes writing the same transcript corrupt it, so resuming a
@@ -209,8 +211,6 @@ function M.list_sessions()
     return a.mtime > b.mtime
   end)
 
-  -- assign live status walking newest-first so the cwd budget lands on the
-  -- most recently touched sessions of each active project
   local budget = vim.deepcopy(ext.cwd_count)
   for _, it in ipairs(items) do
     if open_ids[it.id] then
@@ -307,6 +307,17 @@ function M.toggle()
   Snacks.terminal.toggle("claude", { cwd = vim.fn.getcwd(), win = claude_win() })
 end
 
+-- A brand-new session each time: a unique env var keeps Snacks from reusing
+-- an existing panel, so you can run several Claude chats side by side.
+function M.new()
+  M._n = (M._n or 0) + 1
+  Snacks.terminal.open("claude", {
+    cwd = vim.fn.getcwd(),
+    env = { CLAUDE_NVIM_PANEL = tostring(M._n) },
+    win = claude_win(),
+  })
+end
+
 function M.continue()
   open_terminal({ "claude", "--continue" })
 end
@@ -336,74 +347,85 @@ function M.resume(item)
   open_terminal({ "claude", "--resume", item.id }, item.cwd)
 end
 
--- The "what's live right now" view: panels in this nvim + sessions running
--- elsewhere. Pick a panel to jump to it; pick an external one to fork it.
+-- Jump between Claude panels open in THIS nvim (the ones you can navigate to).
 function M.live()
   local items = {}
   for _, b in ipairs(M.open_buffers()) do
     items[#items + 1] = {
-      kind = "nvim",
       buf = b.buf,
       id = b.id,
       project = b.project,
       label = b.id and ("resume " .. b.id:sub(1, 8)) or "panel",
-      text = "nvim " .. b.project,
+      text = b.project .. " " .. (b.id or ""),
     }
-  end
-  for _, s in ipairs(M.list_sessions()) do
-    if s.live == "ext" then
-      items[#items + 1] = {
-        kind = "ext",
-        id = s.id,
-        cwd = s.cwd,
-        project = s.project,
-        live = "ext",
-        msg = s.msg,
-        text = "live " .. s.project .. " " .. s.msg,
-      }
-    end
   end
   if #items == 0 then
     return vim.notify(
-      "Nothing live. Open a Claude panel with <leader>ai, or resume one with <leader>as.",
+      "No Claude panels open in this nvim yet.\nStart one with <leader>an, or resume one with <leader>as.",
       vim.log.levels.INFO,
       { title = "Claude" }
     )
   end
   Snacks.picker.pick({
-    title = "Live Claude",
+    title = "Live Claude panels (this nvim)",
     items = items,
     format = function(item)
-      if item.kind == "nvim" then
-        return {
-          { "◉ here ", "DiagnosticOk" },
-          { ("%-15s"):format(item.project), "SnacksPickerDirectory" },
-          { " " .. item.label, "SnacksPickerComment" },
-        }
-      end
       return {
-        { "● live ", "DiagnosticWarn" },
-        { ("%-15s"):format(item.project), "SnacksPickerDirectory" },
-        { " " },
-        { (item.msg or ""):sub(1, 60), "SnacksPickerLabel" },
+        { "◉ ", "DiagnosticOk" },
+        { ("%-18s"):format(item.project), "SnacksPickerDirectory" },
+        { " " .. item.label, "SnacksPickerComment" },
       }
     end,
     confirm = function(picker, item)
       picker:close()
-      if item.kind == "nvim" then
-        focus_buf(item.buf)
-      else
-        M.resume(item)
-      end
+      focus_buf(item.buf)
     end,
   })
 end
 
--- Fuzzy-pick across all sessions, preview the transcript, resume on <CR>.
+-- Delete the selected session transcript(s) from disk. Live sessions are
+-- protected. Refreshes the picker by re-running its finder.
+local function delete_sessions(picker)
+  local keep_live, victims = 0, {}
+  for _, it in ipairs(picker:selected({ fallback = true })) do
+    if it.live then
+      keep_live = keep_live + 1
+    elseif it.file then
+      victims[#victims + 1] = it
+    end
+  end
+  if #victims == 0 then
+    return Snacks.notify.warn("Nothing to delete (live sessions are protected)", { title = "Claude" })
+  end
+  local ok = vim.fn.confirm(
+    ("Delete %d session(s) from disk? This cannot be undone."):format(#victims),
+    "&Yes\n&No",
+    2
+  )
+  if ok ~= 1 then
+    return
+  end
+  for _, it in ipairs(victims) do
+    vim.fn.delete(it.file) -- the transcript
+    vim.fn.delete((it.file:gsub("%.jsonl$", "")), "rf") -- its subagents dir, if any
+  end
+  Snacks.notify.info(
+    ("Deleted %d session(s)%s"):format(#victims, keep_live > 0 and (", kept %d live"):format(keep_live) or ""),
+    { title = "Claude" }
+  )
+  picker.list:set_selected()
+  picker.list:set_target()
+  picker:find()
+end
+
+-- Fuzzy-pick across all sessions, preview the transcript, resume on <CR>,
+-- delete with <c-x> / dd (Tab multi-selects).
 function M.sessions()
   Snacks.picker.pick({
     title = "Claude sessions",
-    items = M.list_sessions(),
+    finder = function()
+      return M.list_sessions()
+    end,
     format = function(item)
       local mark = ({
         nvim = { "◉ ", "DiagnosticOk" },
@@ -431,6 +453,11 @@ function M.sessions()
         M.resume(item)
       end
     end,
+    actions = { delete_session = delete_sessions },
+    win = {
+      input = { keys = { ["<c-x>"] = { "delete_session", mode = { "n", "i" } } } },
+      list = { keys = { ["dd"] = "delete_session" } },
+    },
   })
 end
 
@@ -450,9 +477,10 @@ function M.setup()
 
   local map = vim.keymap.set
   map("n", "<leader>ai", M.toggle, { desc = "Cl[a]ude: toggle panel" })
+  map("n", "<leader>an", M.new, { desc = "Cl[a]ude: [n]ew session" })
   map("n", "<leader>ac", M.continue, { desc = "Cl[a]ude: [c]ontinue last" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
-  map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive sessions" })
+  map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive panels" })
 end
 
 return M
