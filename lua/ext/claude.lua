@@ -1061,7 +1061,15 @@ local function stt_insert(text, target)
       vim.fn.chansend(chan, "\27[200~" .. text .. "\27[201~") -- into the chat input
     end
   elseif vim.api.nvim_buf_is_valid(target.buf) then
-    pcall(vim.api.nvim_buf_set_text, target.buf, target.row, target.col, target.row, target.col, { text })
+    local lines = vim.split(text, "\n", { plain = true })
+    local ok = pcall(vim.api.nvim_buf_set_text, target.buf, target.row, target.col, target.row, target.col, lines)
+    -- land the cursor at the end of what we inserted, so it's visible
+    local win = vim.fn.bufwinid(target.buf)
+    if ok and win ~= -1 then
+      local erow = target.row + #lines - 1
+      local ecol = (#lines == 1) and (target.col + #lines[1]) or #lines[#lines]
+      pcall(vim.api.nvim_win_set_cursor, win, { erow + 1, ecol })
+    end
   end
   vim.notify("📝 " .. text, vim.log.levels.INFO, { title = "Claude (dictated)" })
 end
