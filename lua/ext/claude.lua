@@ -423,15 +423,44 @@ function M._poll()
   end
 end
 
--- lualine component: how many chats are currently thinking.
-function M.statusline()
-  local n = 0
+-- Count open chats by state from the last poll.
+local function counts()
+  local thinking, ready = 0, 0
   for buf, st in pairs(M._states) do
-    if st == "working" and vim.api.nvim_buf_is_valid(buf) then
-      n = n + 1
+    if vim.api.nvim_buf_is_valid(buf) then
+      if st == "working" then
+        thinking = thinking + 1
+      else
+        ready = ready + 1
+      end
     end
   end
-  return n > 0 and ("󰚩 %d thinking"):format(n) or ""
+  return thinking, ready
+end
+
+-- lualine components — split so ready (the one you care about) and thinking
+-- can carry their own colours.
+function M.ready_status()
+  local _, ready = counts()
+  return ready > 0 and ("✓ %d ready"):format(ready) or ""
+end
+
+function M.thinking_status()
+  local thinking = counts()
+  return thinking > 0 and ("󰚩 %d"):format(thinking) or ""
+end
+
+-- combined single-string variant (no per-part colour), kept for convenience.
+function M.statusline()
+  local thinking, ready = counts()
+  local parts = {}
+  if ready > 0 then
+    parts[#parts + 1] = ("✓ %d ready"):format(ready)
+  end
+  if thinking > 0 then
+    parts[#parts + 1] = ("󰚩 %d"):format(thinking)
+  end
+  return table.concat(parts, "  ")
 end
 
 -- Switch between Claude chats open in THIS nvim, showing whether each is still

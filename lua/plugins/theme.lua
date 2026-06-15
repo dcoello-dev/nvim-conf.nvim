@@ -44,8 +44,12 @@ return {
         sections = {
           lualine_x = {
             {
-              function() return require('ext.claude').statusline() end,
-              color = {fg = "#bb9af7"}
+              function() return require('ext.claude').ready_status() end,
+              color = {fg = "#9ece6a"}  -- green: chats ready for you
+            },
+            {
+              function() return require('ext.claude').thinking_status() end,
+              color = {fg = "#e0af68"}  -- amber: chats still thinking
             },
             {
               color = {fg = "#ff9e64"}
