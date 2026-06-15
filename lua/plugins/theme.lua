@@ -24,6 +24,7 @@ return {
 
       -- Document existing key chains
       require('which-key').add {
+        { '<leader>a', group = 'AI / Claude' },
         { '<leader>c', group = '[C]ode' },
         { '<leader>d', group = '[D]ocument' },
         { '<leader>r', group = '[R]ename' },

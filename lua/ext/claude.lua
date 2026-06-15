@@ -426,6 +426,23 @@ end
 ---------------------------------------------------------------------------
 
 M._states = M._states or {}
+M._focused = true
+
+-- Fire a Windows toast (WSL) so a finished chat reaches you even when nvim
+-- isn't focused. Best-effort and async; silently no-ops without powershell.
+local function os_notify(title, msg)
+  if vim.fn.executable("powershell.exe") == 0 then
+    return
+  end
+  local ps = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+    .. "$b=New-Object System.Windows.Forms.NotifyIcon; "
+    .. "$b.Icon=[System.Drawing.SystemIcons]::Information; $b.Visible=$true; "
+    .. ("$b.ShowBalloonTip(5000,'%s','%s','Info'); Start-Sleep -Seconds 5; $b.Dispose()"):format(
+      title:gsub("'", "''"),
+      msg:gsub("'", "''")
+    )
+  pcall(vim.fn.jobstart, { "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps }, { detach = true })
+end
 
 -- Poll open chats; notify on a working → ready transition and keep _states
 -- fresh for the statusline. Cheap (reads a few buffers' tails).
@@ -436,6 +453,9 @@ function M._poll()
     local state = M.chat_state(b.buf)
     if M._states[b.buf] == "working" and state == "idle" then
       vim.notify(b.project .. " is ready for you", vim.log.levels.INFO, { title = "Claude", icon = "󰚩" })
+      if not M._focused then
+        os_notify("Claude", b.project .. " is ready for you")
+      end
     end
     if M._states[b.buf] ~= state then
       changed = true
@@ -872,6 +892,11 @@ function M.setup()
     end,
   })
 
+  -- track focus so OS toasts only fire when you've tabbed away from nvim
+  local fg = vim.api.nvim_create_augroup("claude-focus", { clear = true })
+  vim.api.nvim_create_autocmd("FocusGained", { group = fg, callback = function() M._focused = true end })
+  vim.api.nvim_create_autocmd("FocusLost", { group = fg, callback = function() M._focused = false end })
+
   -- background watcher: notify when a chat finishes, drive the statusline
   vim.fn.timer_start(2000, function()
     M._poll()
@@ -879,6 +904,7 @@ function M.setup()
 
   local map = vim.keymap.set
   map("n", "<leader>ai", M.new, { desc = "Cl[a]ude: new chat" })
+  map("n", "<leader>an", M.new, { desc = "Cl[a]ude: new chat (alias)" })
   map("n", "<leader>ar", M.rename, { desc = "Cl[a]ude: [r]ename chat" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
   map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive chats" })
