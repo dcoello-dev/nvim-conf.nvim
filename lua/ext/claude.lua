@@ -910,9 +910,47 @@ end
 -- Text to speech (Windows SAPI via WSL)
 ---------------------------------------------------------------------------
 
-M.tts_voice = "Microsoft Helena Desktop" -- a Spanish voice; "" = system default
+M.tts_voice_es = "Microsoft Helena Desktop" -- Spanish voice
+M.tts_voice_en = "Microsoft Zira Desktop" -- English voice
 M.tts_rate = 1 -- -10 (slow) … 10 (fast)
 local tts_job
+
+-- Rough language guess (es vs en) so the right voice reads the text: Spanish
+-- accent characters plus a tally of common function words; ties go to Spanish.
+local ES_WORDS = {
+  que = true, de = true, la = true, el = true, los = true, las = true, en = true,
+  y = true, un = true, una = true, con = true, por = true, para = true, no = true,
+  se = true, es = true, esto = true, esta = true, este = true, pero = true,
+  como = true, su = true, lo = true, al = true, del = true, te = true, me = true,
+  ya = true, hay = true, son = true, muy = true, eso = true,
+}
+local EN_WORDS = {
+  the = true, ["and"] = true, ["of"] = true, to = true, ["in"] = true, is = true,
+  that = true, it = true, ["for"] = true, with = true, on = true, this = true,
+  you = true, are = true, be = true, as = true, at = true, ["or"] = true,
+  ["not"] = true, ["but"] = true, your = true, have = true, will = true, can = true,
+  from = true, an = true, by = true, we = true, ["if"] = true,
+}
+
+local function detect_lang(text)
+  local es, en = 0, 0
+  for _ in text:gmatch("\195[\128-\191]") do
+    es = es + 2 -- á é í ó ú ñ ü …
+  end
+  for _ in text:gmatch("\194[\161\191]") do
+    es = es + 2 -- ¿ ¡
+  end
+  for w in text:lower():gmatch("%a+") do
+    if ES_WORDS[w] then
+      es = es + 1
+    end
+    if EN_WORDS[w] then
+      en = en + 1
+    end
+  end
+  return en > es and "en" or "es"
+end
+M._detect_lang = detect_lang
 
 -- Stop any current speech.
 function M.stop_speak()
@@ -933,9 +971,11 @@ function M.speak(text)
     return vim.notify("No TTS engine (powershell.exe) found", vim.log.levels.WARN, { title = "Claude" })
   end
   M.stop_speak()
+  local lang = detect_lang(text)
+  local name = lang == "en" and M.tts_voice_en or M.tts_voice_es
   local voice = ""
-  if M.tts_voice ~= "" then
-    voice = "try{$s.SelectVoice('" .. M.tts_voice:gsub("'", "''") .. "')}catch{}; "
+  if name and name ~= "" then
+    voice = "try{$s.SelectVoice('" .. name:gsub("'", "''") .. "')}catch{}; "
   end
   local ps = "Add-Type -AssemblyName System.Speech; "
     .. "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
@@ -946,7 +986,7 @@ function M.speak(text)
   if tts_job > 0 then
     vim.fn.chansend(tts_job, text)
     vim.fn.chanclose(tts_job, "stdin")
-    vim.notify("🔊 Speaking…  (<leader>aq to stop)", vim.log.levels.INFO, { title = "Claude" })
+    vim.notify(("🔊 Speaking (%s)…  (<leader>aq to stop)"):format(lang), vim.log.levels.INFO, { title = "Claude" })
   end
 end
 
