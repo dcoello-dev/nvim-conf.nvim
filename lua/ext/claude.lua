@@ -360,16 +360,36 @@ function M.resume(item)
   open_chat({ "claude", "--resume", item.id }, item.cwd)
 end
 
--- Jump between Claude panels open in THIS nvim (the ones you can navigate to).
+-- Read the Claude TUI's current screen from its terminal buffer and classify
+-- it: "working" when the "esc to interrupt" hint is showing (Claude is
+-- generating / running tools), otherwise "idle" (done, waiting for you). When
+-- working, also return the activity word it's animating ("Doodling", …).
+function M.chat_state(buf)
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+    return "idle"
+  end
+  local n = vim.api.nvim_buf_line_count(buf)
+  local text = table.concat(vim.api.nvim_buf_get_lines(buf, math.max(0, n - 80), -1, false), "\n")
+  if text:find("esc to interrupt", 1, true) then
+    return "working", text:match("([%w%-]+)…%s*%(")
+  end
+  return "idle"
+end
+
+-- Switch between Claude chats open in THIS nvim, showing whether each is still
+-- thinking (●, yellow) or ready for you (✓, green).
 function M.live()
   local items = {}
   for _, b in ipairs(M.open_buffers()) do
+    local state, act = M.chat_state(b.buf)
     items[#items + 1] = {
       buf = b.buf,
       id = b.id,
       project = b.project,
-      label = b.id and ("resume " .. b.id:sub(1, 8)) or "panel",
-      text = b.project .. " " .. (b.id or ""),
+      state = state,
+      act = act,
+      label = b.id and ("resume " .. b.id:sub(1, 8)) or "new chat",
+      text = b.project .. " " .. state,
     }
   end
   if #items == 0 then
@@ -383,10 +403,13 @@ function M.live()
     title = "Claude chats (this nvim)",
     items = items,
     format = function(item)
+      local working = item.state == "working"
       return {
-        { "◉ ", "DiagnosticOk" },
-        { ("%-18s"):format(item.project), "SnacksPickerDirectory" },
-        { " " .. item.label, "SnacksPickerComment" },
+        working and { "● ", "DiagnosticWarn" } or { "✓ ", "DiagnosticOk" },
+        { ("%-16s"):format(item.project), "SnacksPickerDirectory" },
+        working and { "thinking" .. (item.act and (" · " .. item.act .. "…") or ""), "DiagnosticWarn" }
+          or { "ready", "DiagnosticOk" },
+        { "   " .. item.label, "SnacksPickerComment" },
       }
     end,
     confirm = function(picker, item)
