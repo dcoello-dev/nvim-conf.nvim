@@ -547,11 +547,25 @@ function M.live()
       end
     end,
   })
+  local last_sig
   timer = vim.uv.new_timer()
   timer:start(1200, 1200, vim.schedule_wrap(function()
     if not (picker and not picker.closed) then
       return
     end
+    -- Only redraw when a chat's state actually changed; otherwise leave the
+    -- picker (and your cursor) completely alone.
+    local sig = {}
+    for _, b in ipairs(M.open_buffers()) do
+      sig[#sig + 1] = b.buf .. ":" .. tostring(M.chat_state(b.buf))
+    end
+    sig = table.concat(sig, ",")
+    if sig == last_sig then
+      return
+    end
+    last_sig = sig
+    -- keep the cursor where you left it (find() would snap it to the top)
+    picker.list:set_target(picker.list.cursor, picker.list.top, { force = true })
     picker:find()
   end))
 end
