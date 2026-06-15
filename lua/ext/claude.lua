@@ -1160,25 +1160,29 @@ local function spawn_task(instruction, target)
     output = {},
   }
   table.insert(M._tasks, 1, task)
-  task.job = vim.fn.jobstart({ "claude", "-p", "--permission-mode", M.delegate_perm }, {
+  task.job = vim.fn.jobstart({ "claude", "-p", "--output-format", "json", "--permission-mode", M.delegate_perm }, {
     cwd = target.cwd,
     on_stdout = function(_, data)
-      for _, l in ipairs(data) do
-        if l ~= "" then
-          task.output[#task.output + 1] = l
-        end
-      end
+      vim.list_extend(task.output, data)
     end,
     on_exit = function(_, code)
-      task.status = code == 0 and "done" or "failed"
+      local ok, parsed = pcall(vim.json.decode, table.concat(task.output, "\n"))
+      if ok and type(parsed) == "table" then
+        task.result = parsed.result or ""
+        task.session_id = parsed.session_id
+        task.status = parsed.is_error and "failed" or "done"
+      else
+        task.result = vim.trim(table.concat(task.output, "\n"))
+        task.status = (code == 0) and "done" or "failed"
+      end
       task.ended = os.time()
       vim.schedule(function()
         local msg = (task.status == "done" and "✓ task done: " or "✗ task failed: ") .. task.label
-        vim.notify(msg, vim.log.levels.INFO, { title = "Claude task" })
+        vim.notify(msg .. "  (<leader>aj)", vim.log.levels.INFO, { title = "Claude task" })
         if not M._focused then
           os_notify("Claude task", msg)
         end
-        pcall(vim.cmd, "checktime") -- pull in the in-place edits
+        pcall(vim.cmd, "checktime") -- pull in any in-place edits
       end)
     end,
   })
@@ -1262,15 +1266,43 @@ function M.tasks()
       }
     end,
     render = function(t)
-      local lines = { "# " .. t.label, "", "`" .. t.file .. "` · " .. t.status, "", "---", "" }
-      vim.list_extend(lines, t.output)
+      local lines = {
+        "# " .. t.label,
+        "",
+        ("`%s` · %s%s"):format(
+          vim.fn.fnamemodify(t.file, ":t"),
+          t.status,
+          t.session_id and (" · session " .. t.session_id:sub(1, 8)) or ""
+        ),
+        "",
+        "---",
+        "",
+      }
+      vim.list_extend(lines, vim.split(t.result or "(running…)", "\n", { plain = true }))
       return lines
     end,
+    -- <CR> opens the session as a chat — see the whole interaction and continue.
     confirm = function(t)
-      if t.file ~= "" then
+      if t.session_id then
+        M.resume({ id = t.session_id, cwd = t.cwd, project = vim.fn.fnamemodify(t.cwd, ":t"), msg = t.label })
+      elseif t.file ~= "" then
         vim.cmd("edit " .. vim.fn.fnameescape(t.file))
       end
     end,
+    -- o / <c-o>: open the edited file instead.
+    actions = {
+      open_file = function(picker)
+        local it = picker:selected({ fallback = true })[1]
+        if it and it.file ~= "" then
+          picker:close()
+          vim.cmd("edit " .. vim.fn.fnameescape(it.file))
+        end
+      end,
+    },
+    win = {
+      input = { keys = { ["<c-o>"] = { "open_file", mode = { "n", "i" } } } },
+      list = { keys = { ["o"] = "open_file" } },
+    },
   })
 end
 
