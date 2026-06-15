@@ -530,6 +530,37 @@ local function delete_sessions(picker)
   picker:find()
 end
 
+-- Shared rendering for the session pickers.
+local function session_format(item)
+  local mark = ({
+    nvim = { "◉ ", "DiagnosticOk" },
+    ext = { "● ", "DiagnosticWarn" },
+  })[item.live] or { "  ", "Normal" }
+  return {
+    mark,
+    { ("%-15s"):format(item.project), "SnacksPickerDirectory" },
+    { " " },
+    { ("%-9s"):format(item.time_rel), "SnacksPickerComment" },
+    { " " },
+    { (item.msg):sub(1, 80), "SnacksPickerLabel" },
+  }
+end
+
+local function session_preview(ctx)
+  ctx.preview:reset()
+  ctx.preview:set_lines(M.render(ctx.item))
+  ctx.preview:highlight({ ft = "markdown" })
+  ctx.preview:set_title(ctx.item.project .. " / " .. ctx.item.id:sub(1, 8))
+  return true
+end
+
+local function resume_confirm(picker, item)
+  picker:close()
+  if item then
+    M.resume(item)
+  end
+end
+
 -- Fuzzy-pick across all sessions, preview the transcript, resume on <CR>,
 -- delete with <c-x> / dd (Tab multi-selects).
 function M.sessions()
@@ -538,39 +569,84 @@ function M.sessions()
     finder = function()
       return M.list_sessions()
     end,
-    format = function(item)
-      local mark = ({
-        nvim = { "◉ ", "DiagnosticOk" },
-        ext = { "● ", "DiagnosticWarn" },
-      })[item.live] or { "  ", "Normal" }
-      return {
-        mark,
-        { ("%-15s"):format(item.project), "SnacksPickerDirectory" },
-        { " " },
-        { ("%-9s"):format(item.time_rel), "SnacksPickerComment" },
-        { " " },
-        { (item.msg):sub(1, 80), "SnacksPickerLabel" },
-      }
-    end,
-    preview = function(ctx)
-      ctx.preview:reset()
-      ctx.preview:set_lines(M.render(ctx.item))
-      ctx.preview:highlight({ ft = "markdown" })
-      ctx.preview:set_title(ctx.item.project .. " / " .. ctx.item.id:sub(1, 8))
-      return true
-    end,
-    confirm = function(picker, item)
-      picker:close()
-      if item then
-        M.resume(item)
-      end
-    end,
+    format = session_format,
+    preview = session_preview,
+    confirm = resume_confirm,
     actions = { delete_session = delete_sessions },
     win = {
       input = { keys = { ["<c-x>"] = { "delete_session", mode = { "n", "i" } } } },
       list = { keys = { ["dd"] = "delete_session" } },
     },
   })
+end
+
+-- Search transcript contents (ripgrep) and show the sessions that mention it.
+function M.search()
+  if vim.fn.executable("rg") == 0 then
+    return vim.notify("ripgrep (rg) is required for history search", vim.log.levels.WARN, { title = "Claude" })
+  end
+  vim.ui.input({ prompt = "Search Claude history: " }, function(query)
+    if not query or vim.trim(query) == "" then
+      return
+    end
+    local matched = {}
+    for _, f in ipairs(vim.fn.systemlist({ "rg", "-l", "-i", "-F", "--", query, PROJECTS })) do
+      local session = f:match("^(.-)/subagents/") -- map a subagent hit to its session
+      session = (session and session .. ".jsonl") or f
+      if session:match("%.jsonl$") then
+        matched[session] = true
+      end
+    end
+    local items = {}
+    for _, it in ipairs(M.list_sessions()) do
+      if matched[it.file] then
+        items[#items + 1] = it
+      end
+    end
+    if #items == 0 then
+      return vim.notify(("No sessions mention %q"):format(query), vim.log.levels.INFO, { title = "Claude" })
+    end
+    Snacks.picker.pick({
+      title = "Claude history · " .. query,
+      items = items,
+      format = session_format,
+      preview = session_preview,
+      confirm = resume_confirm,
+    })
+  end)
+end
+
+-- Bulk-delete old/empty sessions (live ones are always kept).
+function M.prune()
+  vim.ui.select(
+    { "Empty / trivial sessions", "Older than 30 days", "Both" },
+    { prompt = "Prune Claude history:" },
+    function(choice)
+      if not choice then
+        return
+      end
+      local want_empty = choice ~= "Older than 30 days"
+      local want_old = choice ~= "Empty / trivial sessions"
+      local cutoff = os.time() - 30 * 86400
+      local victims = {}
+      for _, it in ipairs(M.list_sessions()) do
+        if not it.live and ((want_empty and it.msg == "(no prompt)") or (want_old and it.mtime < cutoff)) then
+          victims[#victims + 1] = it
+        end
+      end
+      if #victims == 0 then
+        return vim.notify("Nothing to prune", vim.log.levels.INFO, { title = "Claude" })
+      end
+      if vim.fn.confirm(("Delete %d session(s) from disk? Cannot be undone."):format(#victims), "&Yes\n&No", 2) ~= 1 then
+        return
+      end
+      for _, it in ipairs(victims) do
+        vim.fn.delete(it.file)
+        vim.fn.delete((it.file:gsub("%.jsonl$", "")), "rf")
+      end
+      vim.notify(("Pruned %d session(s)"):format(#victims), vim.log.levels.INFO, { title = "Claude" })
+    end
+  )
 end
 
 ---------------------------------------------------------------------------
@@ -596,6 +672,11 @@ function M.setup()
   map("n", "<leader>ai", M.new, { desc = "Cl[a]ude: new chat" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
   map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive chats" })
+  map("n", "<leader>a/", M.search, { desc = "Cl[a]ude: search history" })
+
+  vim.api.nvim_create_user_command("ClaudePrune", function()
+    M.prune()
+  end, { desc = "Bulk-delete old/empty Claude sessions" })
 end
 
 return M
