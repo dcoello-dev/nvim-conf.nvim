@@ -391,32 +391,77 @@ function M.chat_state(buf)
   return "idle"
 end
 
--- Switch between Claude chats open in THIS nvim, showing whether each is still
--- thinking (●, yellow) or ready for you (✓, green).
-function M.live()
-  local items = {}
+---------------------------------------------------------------------------
+-- Status watcher: notify when a chat finishes, feed the statusline
+---------------------------------------------------------------------------
+
+M._states = M._states or {}
+
+-- Poll open chats; notify on a working → ready transition and keep _states
+-- fresh for the statusline. Cheap (reads a few buffers' tails).
+function M._poll()
+  local seen, changed = {}, false
   for _, b in ipairs(M.open_buffers()) do
-    local state, act = M.chat_state(b.buf)
-    items[#items + 1] = {
-      buf = b.buf,
-      id = b.id,
-      project = b.project,
-      state = state,
-      act = act,
-      label = b.id and ("resume " .. b.id:sub(1, 8)) or "new chat",
-      text = b.project .. " " .. state,
-    }
+    seen[b.buf] = true
+    local state = M.chat_state(b.buf)
+    if M._states[b.buf] == "working" and state == "idle" then
+      vim.notify(b.project .. " is ready for you", vim.log.levels.INFO, { title = "Claude", icon = "󰚩" })
+    end
+    if M._states[b.buf] ~= state then
+      changed = true
+    end
+    M._states[b.buf] = state
   end
-  if #items == 0 then
+  for buf in pairs(M._states) do
+    if not seen[buf] then
+      M._states[buf], changed = nil, true
+    end
+  end
+  if changed then
+    pcall(vim.cmd, "redrawstatus")
+  end
+end
+
+-- lualine component: how many chats are currently thinking.
+function M.statusline()
+  local n = 0
+  for buf, st in pairs(M._states) do
+    if st == "working" and vim.api.nvim_buf_is_valid(buf) then
+      n = n + 1
+    end
+  end
+  return n > 0 and ("󰚩 %d thinking"):format(n) or ""
+end
+
+-- Switch between Claude chats open in THIS nvim, showing whether each is still
+-- thinking (●, yellow) or ready for you (✓, green). Refreshes itself live.
+function M.live()
+  if #M.open_buffers() == 0 then
     return vim.notify(
       "No Claude chats open in this nvim yet.\nStart one with <leader>ai, or resume one with <leader>as.",
       vim.log.levels.INFO,
       { title = "Claude" }
     )
   end
-  Snacks.picker.pick({
+  local timer
+  local picker = Snacks.picker.pick({
     title = "Claude chats (this nvim)",
-    items = items,
+    finder = function()
+      local items = {}
+      for _, b in ipairs(M.open_buffers()) do
+        local state, act = M.chat_state(b.buf)
+        items[#items + 1] = {
+          buf = b.buf,
+          id = b.id,
+          project = b.project,
+          state = state,
+          act = act,
+          label = b.id and ("resume " .. b.id:sub(1, 8)) or "new chat",
+          text = b.project .. " " .. state,
+        }
+      end
+      return items
+    end,
     format = function(item)
       local working = item.state == "working"
       return {
@@ -431,7 +476,23 @@ function M.live()
       picker:close()
       focus_buf(item.buf)
     end,
+    on_close = function()
+      if timer then
+        pcall(function()
+          timer:stop()
+          timer:close()
+        end)
+        timer = nil
+      end
+    end,
   })
+  timer = vim.uv.new_timer()
+  timer:start(1200, 1200, vim.schedule_wrap(function()
+    if not (picker and not picker.closed) then
+      return
+    end
+    picker:find()
+  end))
 end
 
 -- Delete the selected session transcript(s) from disk. Live sessions are
@@ -525,6 +586,11 @@ function M.setup()
       end
     end,
   })
+
+  -- background watcher: notify when a chat finishes, drive the statusline
+  vim.fn.timer_start(2000, function()
+    M._poll()
+  end, { ["repeat"] = -1 })
 
   local map = vim.keymap.set
   map("n", "<leader>ai", M.new, { desc = "Cl[a]ude: new chat" })
