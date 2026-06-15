@@ -53,6 +53,10 @@ return {
               color = {fg = "#e0af68"}  -- amber: chats still thinking
             },
             {
+              function() return require('ext.claude').tasks_status() end,
+              color = {fg = "#7aa2f7"}  -- blue: background delegated tasks
+            },
+            {
               color = {fg = "#ff9e64"}
             },
             {

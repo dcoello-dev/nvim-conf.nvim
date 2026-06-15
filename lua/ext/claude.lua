@@ -1041,40 +1041,19 @@ function M.speak_smart()
 end
 
 ---------------------------------------------------------------------------
--- Speech to text — push-to-talk (mic via WSLg, whisper.cpp transcription)
+-- Voice: push-to-talk dictation, and voice-delegated background tasks
 ---------------------------------------------------------------------------
 
 M.stt_bin = vim.fn.expand("~/.local/share/whisper.cpp/build/bin/whisper-cli")
 M.stt_model = vim.fn.expand("~/.local/share/whisper.cpp/models/ggml-base.bin")
 M.stt_source = "default" -- pulse source (the WSLg microphone)
+M.delegate_perm = "acceptEdits" -- headless permission mode (or "bypassPermissions")
+M._tasks = M._tasks or {}
 local STT_WAV = "/tmp/nvim-stt.wav"
-local rec_job, rec_target
+local rec_job, rec_cb
 
-local function stt_insert(text, target)
-  text = text and vim.trim(text) or ""
-  if text == "" then
-    return vim.notify("(no speech recognized)", vim.log.levels.WARN, { title = "Claude" })
-  end
-  if target.is_chat and vim.api.nvim_buf_is_valid(target.buf) then
-    local chan = vim.bo[target.buf].channel
-    if chan and chan > 0 then
-      vim.fn.chansend(chan, "\27[200~" .. text .. "\27[201~") -- into the chat input
-    end
-  elseif vim.api.nvim_buf_is_valid(target.buf) then
-    local lines = vim.split(text, "\n", { plain = true })
-    local ok = pcall(vim.api.nvim_buf_set_text, target.buf, target.row, target.col, target.row, target.col, lines)
-    -- land the cursor at the end of what we inserted, so it's visible
-    local win = vim.fn.bufwinid(target.buf)
-    if ok and win ~= -1 then
-      local erow = target.row + #lines - 1
-      local ecol = (#lines == 1) and (target.col + #lines[1]) or #lines[#lines]
-      pcall(vim.api.nvim_win_set_cursor, win, { erow + 1, ecol })
-    end
-  end
-  vim.notify("📝 " .. text, vim.log.levels.INFO, { title = "Claude (dictated)" })
-end
-
-local function stt_transcribe(target)
+-- Transcribe the recording (auto es/en) and hand the text to `cb`.
+local function stt_transcribe(cb)
   vim.notify("⏳ Transcribing…", vim.log.levels.INFO, { title = "Claude" })
   local out = {}
   vim.fn.jobstart({ M.stt_bin, "-m", M.stt_model, "-f", STT_WAV, "-l", "auto", "-nt" }, {
@@ -1086,43 +1065,213 @@ local function stt_transcribe(target)
       end
     end,
     on_exit = function()
-      local text = table.concat(out, " ")
-      text = vim.trim((text:gsub("%[[%u%s_]+%]", " "))) -- drop [BLANK_AUDIO], [ Silence ], …
+      local text = vim.trim((table.concat(out, " "):gsub("%[[%u%s_]+%]", " ")))
       vim.schedule(function()
-        stt_insert(text, target)
+        cb(text)
       end)
     end,
   })
 end
 
--- Push-to-talk: first press records the mic; second press stops, transcribes,
--- and inserts at the cursor — or sends it to the chat if you're in one.
-function M.dictate()
+-- Push-to-talk core: first call records the mic, second call stops → cb(text).
+local function record(cb)
   if rec_job then
-    vim.fn.chansend(rec_job, "q") -- ask ffmpeg to finish; on_exit transcribes
+    vim.fn.chansend(rec_job, "q") -- stop; on_exit transcribes with the stored cb
     return
   end
   if vim.fn.executable(M.stt_bin) == 0 then
     return vim.notify("whisper-cli not found (build whisper.cpp)", vim.log.levels.WARN, { title = "Claude" })
   end
-  local buf = vim.api.nvim_get_current_buf()
-  local pos = vim.api.nvim_win_get_cursor(0)
-  rec_target = { buf = buf, is_chat = type(vim.b[buf].claude) == "table", row = pos[1] - 1, col = pos[2] }
+  rec_cb = cb
   rec_job = vim.fn.jobstart(
     { "ffmpeg", "-y", "-loglevel", "error", "-f", "pulse", "-i", M.stt_source, "-ar", "16000", "-ac", "1", STT_WAV },
     {
       on_exit = function()
         rec_job = nil
-        stt_transcribe(rec_target)
+        stt_transcribe(rec_cb)
       end,
     }
   )
   if rec_job and rec_job > 0 then
-    vim.notify("🎙 Recording…  (<leader>aw to stop)", vim.log.levels.INFO, { title = "Claude" })
+    vim.notify("🎙 Recording…  (press the same key to stop)", vim.log.levels.INFO, { title = "Claude" })
   else
     rec_job = nil
     vim.notify("Could not start recording (ffmpeg / mic?)", vim.log.levels.WARN, { title = "Claude" })
   end
+end
+
+-- Insert dictated text at a saved spot (or into a chat).
+local function stt_insert(text, target)
+  text = text and vim.trim(text) or ""
+  if text == "" then
+    return vim.notify("(no speech recognized)", vim.log.levels.WARN, { title = "Claude" })
+  end
+  if target.is_chat and vim.api.nvim_buf_is_valid(target.buf) then
+    local chan = vim.bo[target.buf].channel
+    if chan and chan > 0 then
+      vim.fn.chansend(chan, "\27[200~" .. text .. "\27[201~")
+    end
+  elseif vim.api.nvim_buf_is_valid(target.buf) then
+    local lines = vim.split(text, "\n", { plain = true })
+    local ok = pcall(vim.api.nvim_buf_set_text, target.buf, target.row, target.col, target.row, target.col, lines)
+    local win = vim.fn.bufwinid(target.buf)
+    if ok and win ~= -1 then
+      local erow = target.row + #lines - 1
+      local ecol = (#lines == 1) and (target.col + #lines[1]) or #lines[#lines]
+      pcall(vim.api.nvim_win_set_cursor, win, { erow + 1, ecol })
+    end
+  end
+  vim.notify("📝 " .. text, vim.log.levels.INFO, { title = "Claude (dictated)" })
+end
+
+-- <leader>aw: dictate into the buffer (or the chat you're in).
+function M.dictate()
+  if rec_job then
+    return record() -- stop
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  local pos = vim.api.nvim_win_get_cursor(0)
+  local target = { buf = buf, is_chat = type(vim.b[buf].claude) == "table", row = pos[1] - 1, col = pos[2] }
+  record(function(text)
+    stt_insert(text, target)
+  end)
+end
+
+-- Spawn a headless `claude -p` that resolves the task in the background, in
+-- place. Tracks it, reloads edited files, and notifies on completion.
+local function spawn_task(instruction, target)
+  instruction = vim.trim(instruction or "")
+  if instruction == "" then
+    return vim.notify("(no task heard)", vim.log.levels.WARN, { title = "Claude" })
+  end
+  local prompt
+  if target.sel then
+    prompt = ("%s\n\nEs sobre `%s`, líneas %d-%d:\n```\n%s\n```\n\nEdita el fichero en su sitio.")
+      :format(instruction, target.relfile, target.l1, target.l2, target.sel)
+  else
+    prompt = ("%s\n\n(en el fichero `%s` — edítalo en su sitio.)"):format(instruction, target.relfile)
+  end
+  local task = {
+    label = instruction:sub(1, 60),
+    file = target.file,
+    cwd = target.cwd,
+    status = "running",
+    started = os.time(),
+    output = {},
+  }
+  table.insert(M._tasks, 1, task)
+  task.job = vim.fn.jobstart({ "claude", "-p", "--permission-mode", M.delegate_perm }, {
+    cwd = target.cwd,
+    on_stdout = function(_, data)
+      for _, l in ipairs(data) do
+        if l ~= "" then
+          task.output[#task.output + 1] = l
+        end
+      end
+    end,
+    on_exit = function(_, code)
+      task.status = code == 0 and "done" or "failed"
+      task.ended = os.time()
+      vim.schedule(function()
+        local msg = (task.status == "done" and "✓ task done: " or "✗ task failed: ") .. task.label
+        vim.notify(msg, vim.log.levels.INFO, { title = "Claude task" })
+        if not M._focused then
+          os_notify("Claude task", msg)
+        end
+        pcall(vim.cmd, "checktime") -- pull in the in-place edits
+      end)
+    end,
+  })
+  if task.job and task.job > 0 then
+    vim.fn.chansend(task.job, prompt)
+    vim.fn.chanclose(task.job, "stdin")
+    vim.notify("🤖 Delegated: " .. task.label, vim.log.levels.INFO, { title = "Claude" })
+  else
+    task.status = "failed"
+    vim.notify("Could not start claude -p", vim.log.levels.WARN, { title = "Claude" })
+  end
+end
+
+-- Capture what a task acts on: the visual selection, or the whole file.
+local function delegate_target(visual)
+  local buf = vim.api.nvim_get_current_buf()
+  local file = vim.api.nvim_buf_get_name(buf)
+  local cwd = current_dir()
+  local relfile = (file:sub(1, #cwd + 1) == cwd .. "/") and file:sub(#cwd + 2) or file
+  local t = { buf = buf, file = file, cwd = cwd, relfile = relfile }
+  if visual then
+    local p1, p2 = vim.fn.getpos("v"), vim.fn.getpos(".")
+    t.sel = table.concat(vim.fn.getregion(p1, p2, { type = vim.fn.mode() }), "\n")
+    t.l1, t.l2 = math.min(p1[2], p2[2]), math.max(p1[2], p2[2])
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
+  end
+  return t
+end
+
+-- <leader>ag: speak a task; a background claude resolves it in place.
+function M.delegate()
+  if rec_job then
+    return record() -- stop
+  end
+  local target = delegate_target(false)
+  record(function(text)
+    spawn_task(text, target)
+  end)
+end
+
+function M.delegate_visual()
+  if rec_job then
+    return record()
+  end
+  local target = delegate_target(true)
+  record(function(text)
+    spawn_task(text, target)
+  end)
+end
+
+-- Count of currently-running delegated tasks (for the statusline).
+function M.tasks_status()
+  local n = 0
+  for _, t in ipairs(M._tasks) do
+    if t.status == "running" then
+      n = n + 1
+    end
+  end
+  return n > 0 and ("🤖 %d"):format(n) or ""
+end
+
+-- <leader>aj: the delegated-task list — status, the result, jump to the file.
+function M.tasks()
+  if #M._tasks == 0 then
+    return vim.notify("No delegated tasks yet (<leader>ag on a selection)", vim.log.levels.INFO, { title = "Claude" })
+  end
+  data_picker.pick({
+    title = "Delegated tasks",
+    items = M._tasks,
+    format = function(t)
+      local mark = ({
+        running = { "● ", "DiagnosticWarn" },
+        done = { "✓ ", "DiagnosticOk" },
+        failed = { "✗ ", "DiagnosticError" },
+      })[t.status] or { "  ", "Normal" }
+      return {
+        mark,
+        { ("%-14s"):format(vim.fn.fnamemodify(t.file, ":t")), "SnacksPickerDirectory" },
+        { "  " },
+        { t.label, "SnacksPickerLabel" },
+      }
+    end,
+    render = function(t)
+      local lines = { "# " .. t.label, "", "`" .. t.file .. "` · " .. t.status, "", "---", "" }
+      vim.list_extend(lines, t.output)
+      return lines
+    end,
+    confirm = function(t)
+      if t.file ~= "" then
+        vim.cmd("edit " .. vim.fn.fnameescape(t.file))
+      end
+    end,
+  })
 end
 
 ---------------------------------------------------------------------------
@@ -1163,6 +1312,9 @@ function M.setup()
   map("x", "<leader>ap", M.speak_selection, { desc = "Cl[a]ude: s[p]eak selection" })
   map("n", "<leader>aq", M.stop_speak, { desc = "Cl[a]ude: stop speaking ([q]uiet)" })
   map("n", "<leader>aw", M.dictate, { desc = "Cl[a]ude: dictate / push-to-talk ([w]rite)" })
+  map("n", "<leader>ag", M.delegate, { desc = "Cl[a]ude: dele[g]ate a voice task (file)" })
+  map("x", "<leader>ag", M.delegate_visual, { desc = "Cl[a]ude: dele[g]ate a voice task (selection)" })
+  map("n", "<leader>aj", M.tasks, { desc = "Cl[a]ude: delegated tasks ([j]obs)" })
 
   vim.api.nvim_create_user_command("ClaudePrune", function()
     M.prune()
