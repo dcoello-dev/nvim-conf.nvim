@@ -33,6 +33,7 @@ vim.api.nvim_create_autocmd({ "BufEnter", "CursorHold", "CursorHoldI", "FocusGai
 
 local utils = require("ext.utils")
 require("ext.autocommands")
+require("ext.claude").setup()
 
 vim.keymap.set('t', '<Esc>', [[<C-\><C-n>]])
 vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>')
@@ -65,6 +66,18 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require('lazy').setup {
+  {
+  "alex-popov-tech/store.nvim",
+  dependencies = {
+    { "OXY2DEV/markview.nvim", opts = {} },
+    -- Optional: inline image rendering in README previews (Kitty, Ghostty, WezTerm only)
+    -- { "3rd/image.nvim", opts = { integrations = { markdown = { enabled = false } } } },
+  },
+  opts = {
+    -- layout = "tab", -- recommended when using image preview
+  },
+  cmd = "Store",
+},
   {import = 'plugins'}
 }
 
