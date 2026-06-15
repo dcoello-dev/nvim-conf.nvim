@@ -123,7 +123,14 @@ local function parse_claude_buf(buf)
   -- clean entry in the buffers picker
   local mark = vim.b[buf].claude
   if type(mark) == "table" then
-    return { buf = buf, cwd = mark.cwd, id = mark.id, project = mark.project or "claude" }
+    return {
+      buf = buf,
+      cwd = mark.cwd,
+      id = mark.id,
+      project = mark.project or "claude",
+      name = mark.name,
+      seq = mark.seq,
+    }
   end
   -- fallback: a claude terminal opened outside this module
   if vim.bo[buf].buftype ~= "terminal" then
@@ -295,23 +302,27 @@ local function current_dir()
   return vim.fn.getcwd()
 end
 
+-- A buffer's display name: a stable, unique #id plus its custom name or
+-- project. The #id keeps two chats in the same project from ever colliding.
+local function chat_label(mark)
+  return ("Claude #%d · %s"):format(mark.seq or 0, mark.name or mark.project or "claude")
+end
+
 local function open_chat(cmd, cwd)
   cwd = cwd or current_dir()
   vim.cmd("enew")
   local buf = vim.api.nvim_get_current_buf()
   vim.fn.jobstart(cmd, { term = true, cwd = cwd })
-  -- mark the buffer (carry the session id when resuming) and give it a
-  -- readable name so it reads as a clear "Claude" entry in <leader><leader>
   local id
   for i, a in ipairs(cmd) do
     if a == "--resume" then
       id = cmd[i + 1]
     end
   end
-  local project = vim.fn.fnamemodify(cwd, ":t")
-  vim.b[buf].claude = { id = id, cwd = cwd, project = project }
   M._seq = (M._seq or 0) + 1
-  pcall(vim.api.nvim_buf_set_name, buf, ("Claude · %s · %d"):format(project, M._seq))
+  local mark = { id = id, cwd = cwd, project = vim.fn.fnamemodify(cwd, ":t"), seq = M._seq }
+  vim.b[buf].claude = mark
+  pcall(vim.api.nvim_buf_set_name, buf, chat_label(mark))
   vim.cmd("startinsert")
 end
 
@@ -349,6 +360,24 @@ end
 -- between them with <leader>al.
 function M.new()
   open_chat({ "claude" })
+end
+
+-- Give the current chat a custom name (the #id is always kept for uniqueness).
+function M.rename(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local mark = vim.b[buf].claude
+  if type(mark) ~= "table" then
+    return vim.notify("Not a Claude chat buffer", vim.log.levels.WARN, { title = "Claude" })
+  end
+  vim.ui.input({ prompt = "Name this chat: ", default = mark.name or mark.project }, function(name)
+    if not name or vim.trim(name) == "" then
+      return
+    end
+    mark.name = vim.trim(name)
+    vim.b[buf].claude = mark
+    pcall(vim.api.nvim_buf_set_name, buf, chat_label(mark))
+    vim.notify(("Renamed to #%d %s"):format(mark.seq or 0, mark.name), vim.log.levels.INFO, { title = "Claude" })
+  end)
 end
 
 -- Resume a session, without ever duplicating a live one.
@@ -484,10 +513,12 @@ function M.live()
           buf = b.buf,
           id = b.id,
           project = b.project,
+          name = b.name,
+          seq = b.seq,
           state = state,
           act = act,
           label = b.id and ("resume " .. b.id:sub(1, 8)) or "new chat",
-          text = b.project .. " " .. state,
+          text = (b.name or b.project) .. " " .. state,
         }
       end
       return items
@@ -496,7 +527,7 @@ function M.live()
       local working = item.state == "working"
       return {
         working and { "● ", "DiagnosticWarn" } or { "✓ ", "DiagnosticOk" },
-        { ("%-16s"):format(item.project), "SnacksPickerDirectory" },
+        { ("%-20s"):format(("#%d %s"):format(item.seq or 0, item.name or item.project)), "SnacksPickerDirectory" },
         working and { "thinking" .. (item.act and (" · " .. item.act .. "…") or ""), "DiagnosticWarn" }
           or { "ready", "DiagnosticOk" },
         { "   " .. item.label, "SnacksPickerComment" },
@@ -834,6 +865,7 @@ function M.setup()
 
   local map = vim.keymap.set
   map("n", "<leader>ai", M.new, { desc = "Cl[a]ude: new chat" })
+  map("n", "<leader>ar", M.rename, { desc = "Cl[a]ude: [r]ename chat" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
   map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive chats" })
   map("n", "<leader>a/", M.search, { desc = "Cl[a]ude: search history" })
