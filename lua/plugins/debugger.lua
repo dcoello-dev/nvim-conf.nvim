@@ -55,12 +55,13 @@ return {
           widgets.centered_float(widgets.scopes)
         end)
 
-        dap.adapters.cpp = {
-          type = 'executable',
-          attach = {pidProperty = "pid", pidSelect = "ask"},
-          command = 'lldb-vscode-14',
-          env = {LLDB_LAUNCH_FLAG_LAUNCH_IN_TTY = "YES"},
-          name = "lldb"
+        dap.adapters.codelldb = {
+          type = 'server',
+          port = '${port}',
+          executable = {
+            command = 'codelldb',
+            args = { '--port', '${port}' },
+          },
         }
 
         dap.configurations.cpp = {
