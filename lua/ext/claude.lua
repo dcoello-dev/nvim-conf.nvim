@@ -530,6 +530,48 @@ local function delete_sessions(picker)
   picker:find()
 end
 
+-- Text of the last assistant message in a transcript.
+local function last_response(file)
+  local last
+  for _, line in ipairs(vim.fn.readfile(file)) do
+    if line ~= "" then
+      local ok, rec = pcall(vim.json.decode, line)
+      if ok and type(rec) == "table" and rec.type == "assistant" and type(rec.message) == "table" then
+        local c, parts = rec.message.content, {}
+        if type(c) == "string" then
+          parts[1] = c
+        elseif type(c) == "table" then
+          for _, blk in ipairs(c) do
+            if type(blk) == "table" and blk.type == "text" and blk.text then
+              parts[#parts + 1] = blk.text
+            end
+          end
+        end
+        local t = vim.trim(table.concat(parts, "\n"))
+        if t ~= "" then
+          last = t
+        end
+      end
+    end
+  end
+  return last
+end
+
+-- Picker action: yank the highlighted session's last response.
+local function yank_last(picker)
+  local item = picker:selected({ fallback = true })[1]
+  if not item or not item.file then
+    return
+  end
+  local t = last_response(item.file)
+  if not t then
+    return Snacks.notify.warn("No assistant response in this session", { title = "Claude" })
+  end
+  vim.fn.setreg("+", t)
+  vim.fn.setreg('"', t)
+  Snacks.notify.info(("Yanked last response (%d chars)"):format(#t), { title = "Claude" })
+end
+
 -- Shared rendering for the session pickers.
 local function session_format(item)
   local mark = ({
@@ -572,10 +614,15 @@ function M.sessions()
     format = session_format,
     preview = session_preview,
     confirm = resume_confirm,
-    actions = { delete_session = delete_sessions },
+    actions = { delete_session = delete_sessions, yank_response = yank_last },
     win = {
-      input = { keys = { ["<c-x>"] = { "delete_session", mode = { "n", "i" } } } },
-      list = { keys = { ["dd"] = "delete_session" } },
+      input = {
+        keys = {
+          ["<c-x>"] = { "delete_session", mode = { "n", "i" } },
+          ["<c-y>"] = { "yank_response", mode = { "n", "i" } },
+        },
+      },
+      list = { keys = { ["dd"] = "delete_session", ["y"] = "yank_response" } },
     },
   })
 end
@@ -650,6 +697,96 @@ function M.prune()
 end
 
 ---------------------------------------------------------------------------
+-- Send editor context to a chat
+---------------------------------------------------------------------------
+
+-- Choose the chat to send to: the only one, the visible one, else ask.
+local function with_chat(cb)
+  local bufs = M.open_buffers()
+  if #bufs == 0 then
+    return vim.notify("No Claude chat open. Start one with <leader>ai.", vim.log.levels.WARN, { title = "Claude" })
+  end
+  if #bufs == 1 then
+    return cb(bufs[1])
+  end
+  local visible = vim.tbl_filter(function(b)
+    return #vim.fn.win_findbuf(b.buf) > 0
+  end, bufs)
+  if #visible == 1 then
+    return cb(visible[1])
+  end
+  vim.ui.select(bufs, {
+    prompt = "Send to which Claude chat?",
+    format_item = function(b)
+      return b.project .. (b.id and (" (" .. b.id:sub(1, 8) .. ")") or "")
+    end,
+  }, function(b)
+    if b then
+      cb(b)
+    end
+  end)
+end
+
+-- Paste text into a chat's input without submitting it (bracketed paste, so
+-- newlines aren't read as Enter).
+local function paste_to(b, text)
+  local chan = vim.bo[b.buf].channel
+  if not chan or chan <= 0 then
+    return
+  end
+  vim.fn.chansend(chan, "\27[200~" .. text .. "\27[201~")
+  vim.notify("Sent to " .. b.project, vim.log.levels.INFO, { title = "Claude" })
+end
+
+-- @-mention the current file (relative to the chat's cwd).
+function M.send_file()
+  local path = vim.fn.expand("%:p")
+  if path == "" then
+    return vim.notify("No file in the current buffer", vim.log.levels.WARN, { title = "Claude" })
+  end
+  with_chat(function(b)
+    local cwd = (b.cwd or vim.fn.getcwd()):gsub("/+$", "")
+    local rel = (path:sub(1, #cwd + 1) == cwd .. "/") and path:sub(#cwd + 2) or path
+    paste_to(b, "@" .. rel .. " ")
+  end)
+end
+
+-- Send the current visual selection, fenced, with its file for context.
+function M.send_selection()
+  local region = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = vim.fn.mode() })
+  local text = table.concat(region, "\n")
+  local ref = vim.fn.expand("%:.")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
+  if vim.trim(text) == "" then
+    return
+  end
+  with_chat(function(b)
+    paste_to(b, ("In `%s`:\n```\n%s\n```\n"):format(ref, text))
+  end)
+end
+
+-- Send the current buffer's LSP diagnostics.
+function M.send_diagnostics()
+  local diags = vim.diagnostic.get(0)
+  if #diags == 0 then
+    return vim.notify("No diagnostics in this buffer", vim.log.levels.INFO, { title = "Claude" })
+  end
+  local ref = vim.fn.expand("%:.")
+  local lines = {}
+  for _, d in ipairs(diags) do
+    lines[#lines + 1] = ("%s:%d  %s: %s"):format(
+      ref,
+      (d.lnum or 0) + 1,
+      vim.diagnostic.severity[d.severity] or "?",
+      (d.message or ""):gsub("%s+", " ")
+    )
+  end
+  with_chat(function(b)
+    paste_to(b, "Diagnostics:\n" .. table.concat(lines, "\n") .. "\n")
+  end)
+end
+
+---------------------------------------------------------------------------
 -- Wiring
 ---------------------------------------------------------------------------
 
@@ -673,6 +810,9 @@ function M.setup()
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
   map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive chats" })
   map("n", "<leader>a/", M.search, { desc = "Cl[a]ude: search history" })
+  map("n", "<leader>af", M.send_file, { desc = "Cl[a]ude: send @[f]ile" })
+  map("x", "<leader>av", M.send_selection, { desc = "Cl[a]ude: send selection" })
+  map("n", "<leader>ad", M.send_diagnostics, { desc = "Cl[a]ude: send [d]iagnostics" })
 
   vim.api.nvim_create_user_command("ClaudePrune", function()
     M.prune()
