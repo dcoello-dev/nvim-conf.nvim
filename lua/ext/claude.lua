@@ -1,15 +1,14 @@
 -- Claude Code integration: drive the `claude` CLI from Neovim (uses your
 -- Max subscription via the CLI — no API keys).
 --
---   <leader>ai  open Claude for this project (reuse its buffer if one's open)
---   <leader>an  start a NEW Claude chat (a fresh buffer each time)
---   <leader>ac  continue the most recent conversation here
+--   <leader>ai  open a new Claude chat here (run it again for another). Each
+--               is a buffer named "Claude · <project>", so it reads clearly
+--               in the buffers picker (<leader><leader>).
 --   <leader>as  fuzzy-pick ANY session across ALL projects, with a transcript
 --               preview; resume the chosen one in its own cwd. Live sessions
 --               are marked (◉ here / ● elsewhere) and protected from being
 --               duplicated; <c-x> or dd deletes the selected session(s).
---   <leader>al  switch between Claude chat buffers open in THIS nvim (the
---               live ones you can actually navigate to)
+--   <leader>al  switch between Claude chats open in THIS nvim
 --
 -- Every chat opens as a terminal buffer in the current window (no split) —
 -- navigate them like any other buffer. A session is one append-only JSONL
@@ -116,7 +115,17 @@ end
 
 -- Inspect a terminal buffer running `claude`: term://<cwd>//<pid>:<cmd>.
 local function parse_claude_buf(buf)
-  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "terminal" then
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return nil
+  end
+  -- our own marker, set by open_chat — survives renaming the buffer for a
+  -- clean entry in the buffers picker
+  local mark = vim.b[buf].claude
+  if type(mark) == "table" then
+    return { buf = buf, cwd = mark.cwd, id = mark.id, project = mark.project or "claude" }
+  end
+  -- fallback: a claude terminal opened outside this module
+  if vim.bo[buf].buftype ~= "terminal" then
     return nil
   end
   local cwd, cmd = vim.api.nvim_buf_get_name(buf):match("^term://(.-)//%d+:(.*)$")
@@ -271,8 +280,22 @@ end
 -- Open `cmd` as a terminal in a NEW buffer in the current window — no split,
 -- so Claude chats are just buffers you switch between.
 local function open_chat(cmd, cwd)
+  cwd = cwd or vim.fn.getcwd()
   vim.cmd("enew")
-  vim.fn.jobstart(cmd, { term = true, cwd = cwd or vim.fn.getcwd() })
+  local buf = vim.api.nvim_get_current_buf()
+  vim.fn.jobstart(cmd, { term = true, cwd = cwd })
+  -- mark the buffer (carry the session id when resuming) and give it a
+  -- readable name so it reads as a clear "Claude" entry in <leader><leader>
+  local id
+  for i, a in ipairs(cmd) do
+    if a == "--resume" then
+      id = cmd[i + 1]
+    end
+  end
+  local project = vim.fn.fnamemodify(cwd, ":t")
+  vim.b[buf].claude = { id = id, cwd = cwd, project = project }
+  M._seq = (M._seq or 0) + 1
+  pcall(vim.api.nvim_buf_set_name, buf, ("Claude · %s · %d"):format(project, M._seq))
   vim.cmd("startinsert")
 end
 
@@ -306,25 +329,10 @@ end
 -- Actions
 ---------------------------------------------------------------------------
 
--- Open Claude for the current project, reusing its buffer if one is already
--- open here, otherwise a fresh one.
-function M.open()
-  local cwd = vim.fn.getcwd()
-  for _, b in ipairs(M.open_buffers()) do
-    if b.cwd == cwd then
-      return focus_buf(b.buf)
-    end
-  end
-  open_chat({ "claude" }, cwd)
-end
-
--- A brand-new chat buffer each time, for running several side by side.
+-- A brand-new chat buffer. Run <leader>ai again for another one; switch
+-- between them with <leader>al.
 function M.new()
   open_chat({ "claude" })
-end
-
-function M.continue()
-  open_chat({ "claude", "--continue" })
 end
 
 -- Resume a session, without ever duplicating a live one.
@@ -366,7 +374,7 @@ function M.live()
   end
   if #items == 0 then
     return vim.notify(
-      "No Claude chats open in this nvim yet.\nStart one with <leader>an, or resume one with <leader>as.",
+      "No Claude chats open in this nvim yet.\nStart one with <leader>ai, or resume one with <leader>as.",
       vim.log.levels.INFO,
       { title = "Claude" }
     )
@@ -481,11 +489,9 @@ function M.setup()
   })
 
   local map = vim.keymap.set
-  map("n", "<leader>ai", M.open, { desc = "Cl[a]ude: open here" })
-  map("n", "<leader>an", M.new, { desc = "Cl[a]ude: [n]ew session" })
-  map("n", "<leader>ac", M.continue, { desc = "Cl[a]ude: [c]ontinue last" })
+  map("n", "<leader>ai", M.new, { desc = "Cl[a]ude: new chat" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
-  map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive panels" })
+  map("n", "<leader>al", M.live, { desc = "Cl[a]ude: [l]ive chats" })
 end
 
 return M
