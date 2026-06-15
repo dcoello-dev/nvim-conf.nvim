@@ -1,15 +1,15 @@
 # Check Lua Formatting
 name: Check Lua Formatting
-on: pull_request_target
+on: pull_request
 
 jobs:
   stylua-check:
-    if: github.repository == 'nvim-lua/kickstart.nvim'
+    if: github.repository == 'dcoello-dev/nvim-conf.nvim'
     name: Stylua Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Stylua Check
@@ -18,4 +18,3 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           version: latest
           args: --check .
-
