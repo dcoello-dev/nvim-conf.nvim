@@ -22,6 +22,7 @@
 
 local M = {}
 
+local data_picker = require("ext.data_picker")
 local PROJECTS = vim.fn.expand("~/.claude/projects")
 
 ---------------------------------------------------------------------------
@@ -596,24 +597,19 @@ local function session_preview(ctx)
   return true
 end
 
-local function resume_confirm(picker, item)
-  picker:close()
-  if item then
-    M.resume(item)
-  end
-end
-
 -- Fuzzy-pick across all sessions, preview the transcript, resume on <CR>,
 -- delete with <c-x> / dd (Tab multi-selects).
 function M.sessions()
-  Snacks.picker.pick({
+  data_picker.pick({
     title = "Claude sessions",
-    finder = function()
+    items = function()
       return M.list_sessions()
     end,
     format = session_format,
     preview = session_preview,
-    confirm = resume_confirm,
+    confirm = function(item)
+      M.resume(item)
+    end,
     actions = { delete_session = delete_sessions, yank_response = yank_last },
     win = {
       input = {
@@ -653,12 +649,14 @@ function M.search()
     if #items == 0 then
       return vim.notify(("No sessions mention %q"):format(query), vim.log.levels.INFO, { title = "Claude" })
     end
-    Snacks.picker.pick({
+    data_picker.pick({
       title = "Claude history · " .. query,
       items = items,
       format = session_format,
       preview = session_preview,
-      confirm = resume_confirm,
+      confirm = function(item)
+        M.resume(item)
+      end,
     })
   end)
 end
