@@ -667,6 +667,27 @@ local function yank_last(picker)
   Snacks.notify.info(("Yanked last response (%d chars)"):format(#t), { title = "Claude" })
 end
 
+-- Strip code blocks and markdown so a spoken response sounds natural.
+local function clean_for_speech(text)
+  text = text:gsub("```[^\n]*\n.-```", " (code omitted) ")
+  text = text:gsub("`([^`]*)`", "%1")
+  text = text:gsub("[*_#>`]", "")
+  return text
+end
+
+-- Picker action: read the highlighted session's last response aloud.
+local function speak_response(picker)
+  local item = picker:selected({ fallback = true })[1]
+  if not item or not item.file then
+    return
+  end
+  local t = last_response(item.file)
+  if not t then
+    return Snacks.notify.warn("No response to read in this session", { title = "Claude" })
+  end
+  M.speak(clean_for_speech(t))
+end
+
 -- Shared rendering for the session pickers.
 local function session_format(item)
   local mark = ({
@@ -704,15 +725,22 @@ function M.sessions()
     confirm = function(item)
       M.resume(item)
     end,
-    actions = { delete_session = delete_sessions, yank_response = yank_last },
+    actions = {
+      delete_session = delete_sessions,
+      yank_response = yank_last,
+      speak_response = speak_response,
+    },
     win = {
       input = {
         keys = {
           ["<c-x>"] = { "delete_session", mode = { "n", "i" } },
           ["<c-y>"] = { "yank_response", mode = { "n", "i" } },
+          ["<c-s>"] = { "speak_response", mode = { "n", "i" } },
         },
       },
-      list = { keys = { ["dd"] = "delete_session", ["y"] = "yank_response" } },
+      list = {
+        keys = { ["dd"] = "delete_session", ["y"] = "yank_response", ["S"] = "speak_response" },
+      },
     },
   })
 end
@@ -879,6 +907,100 @@ function M.send_diagnostics()
 end
 
 ---------------------------------------------------------------------------
+-- Text to speech (Windows SAPI via WSL)
+---------------------------------------------------------------------------
+
+M.tts_voice = "Microsoft Helena Desktop" -- a Spanish voice; "" = system default
+M.tts_rate = 1 -- -10 (slow) … 10 (fast)
+local tts_job
+
+-- Stop any current speech.
+function M.stop_speak()
+  if tts_job then
+    pcall(vim.fn.jobstop, tts_job)
+    tts_job = nil
+  end
+end
+
+-- Speak text aloud via Windows SAPI. The text goes over stdin, so its length
+-- and quoting are never a problem. Cancels any current speech first.
+function M.speak(text)
+  text = text and vim.trim(text) or ""
+  if text == "" then
+    return
+  end
+  if vim.fn.executable("powershell.exe") == 0 then
+    return vim.notify("No TTS engine (powershell.exe) found", vim.log.levels.WARN, { title = "Claude" })
+  end
+  M.stop_speak()
+  local voice = ""
+  if M.tts_voice ~= "" then
+    voice = "try{$s.SelectVoice('" .. M.tts_voice:gsub("'", "''") .. "')}catch{}; "
+  end
+  local ps = "Add-Type -AssemblyName System.Speech; "
+    .. "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    .. voice
+    .. ("$s.Rate=%d; "):format(M.tts_rate)
+    .. "$t=[Console]::In.ReadToEnd(); $s.Speak($t)"
+  tts_job = vim.fn.jobstart({ "powershell.exe", "-NoProfile", "-Command", ps })
+  if tts_job > 0 then
+    vim.fn.chansend(tts_job, text)
+    vim.fn.chanclose(tts_job, "stdin")
+    vim.notify("🔊 Speaking…  (<leader>aq to stop)", vim.log.levels.INFO, { title = "Claude" })
+  end
+end
+
+-- Speak the current visual selection.
+function M.speak_selection()
+  local region = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = vim.fn.mode() })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
+  M.speak(table.concat(region, "\n"))
+end
+
+-- Speak the whole current buffer.
+function M.speak_buffer()
+  M.speak(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"))
+end
+
+-- Speak the current chat's last response (by its id, or the most recent
+-- session in this directory if the chat is fresh).
+function M.speak_chat()
+  local mark = vim.b[vim.api.nvim_get_current_buf()].claude
+  local want_id = type(mark) == "table" and mark.id or nil
+  local cwd = (type(mark) == "table" and mark.cwd) or current_dir()
+  local file
+  for _, it in ipairs(M.list_sessions()) do -- newest first
+    if want_id then
+      if it.id == want_id then
+        file = it.file
+        break
+      end
+    elseif it.cwd == cwd then
+      file = it.file
+      break
+    end
+  end
+  if not file then
+    return vim.notify("No session found to read", vim.log.levels.INFO, { title = "Claude" })
+  end
+  local t = last_response(file)
+  if t then
+    M.speak(clean_for_speech(t))
+  else
+    vim.notify("No response yet", vim.log.levels.INFO, { title = "Claude" })
+  end
+end
+
+-- Smart entry: in a chat buffer read Claude's last reply, otherwise the file.
+function M.speak_smart()
+  if type(vim.b[vim.api.nvim_get_current_buf()].claude) == "table" then
+    M.speak_chat()
+  else
+    M.speak_buffer()
+  end
+end
+
+---------------------------------------------------------------------------
 -- Wiring
 ---------------------------------------------------------------------------
 
@@ -912,6 +1034,9 @@ function M.setup()
   map("n", "<leader>af", M.send_file, { desc = "Cl[a]ude: send @[f]ile" })
   map("x", "<leader>av", M.send_selection, { desc = "Cl[a]ude: send selection" })
   map("n", "<leader>ad", M.send_diagnostics, { desc = "Cl[a]ude: send [d]iagnostics" })
+  map("n", "<leader>ap", M.speak_smart, { desc = "Cl[a]ude: s[p]eak (reply / file)" })
+  map("x", "<leader>ap", M.speak_selection, { desc = "Cl[a]ude: s[p]eak selection" })
+  map("n", "<leader>aq", M.stop_speak, { desc = "Cl[a]ude: stop speaking ([q]uiet)" })
 
   vim.api.nvim_create_user_command("ClaudePrune", function()
     M.prune()
