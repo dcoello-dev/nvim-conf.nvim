@@ -1,20 +1,22 @@
 -- Claude Code integration: drive the `claude` CLI from Neovim (uses your
 -- Max subscription via the CLI — no API keys).
 --
---   <leader>ai  toggle a Claude panel in the current project (like lazygit)
---   <leader>an  start a NEW Claude session here (a fresh panel each time)
+--   <leader>ai  open Claude for this project (reuse its buffer if one's open)
+--   <leader>an  start a NEW Claude chat (a fresh buffer each time)
 --   <leader>ac  continue the most recent conversation here
 --   <leader>as  fuzzy-pick ANY session across ALL projects, with a transcript
 --               preview; resume the chosen one in its own cwd. Live sessions
 --               are marked (◉ here / ● elsewhere) and protected from being
 --               duplicated; <c-x> or dd deletes the selected session(s).
---   <leader>al  jump between Claude panels open in THIS nvim (the live ones
---               you can actually navigate to)
+--   <leader>al  switch between Claude chat buffers open in THIS nvim (the
+--               live ones you can actually navigate to)
 --
--- A session is one append-only JSONL transcript under ~/.claude/projects. Two
--- `claude` processes writing the same transcript corrupt it, so resuming a
--- live session focuses the existing panel (if it's here) or offers a
--- --fork-session copy (if it's running elsewhere) instead of duplicating it.
+-- Every chat opens as a terminal buffer in the current window (no split) —
+-- navigate them like any other buffer. A session is one append-only JSONL
+-- transcript under ~/.claude/projects; two `claude` processes writing the
+-- same transcript corrupt it, so resuming a live session focuses the existing
+-- buffer (if it's here) or offers a --fork-session copy (if it's running
+-- elsewhere) instead of duplicating it.
 --
 -- Listing/rendering/detection are plain Lua (no plugin deps) — the same shape
 -- a future argos viewer would reuse. Snacks is only touched in the actions.
@@ -266,15 +268,16 @@ end
 -- Terminal helpers (Snacks)
 ---------------------------------------------------------------------------
 
-local function claude_win()
-  return { position = "right", width = 0.45, wo = { winbar = "" } }
+-- Open `cmd` as a terminal in a NEW buffer in the current window — no split,
+-- so Claude chats are just buffers you switch between.
+local function open_chat(cmd, cwd)
+  vim.cmd("enew")
+  vim.fn.jobstart(cmd, { term = true, cwd = cwd or vim.fn.getcwd() })
+  vim.cmd("startinsert")
 end
 
-local function open_terminal(cmd, cwd)
-  return Snacks.terminal.open(cmd, { cwd = cwd or vim.fn.getcwd(), win = claude_win() })
-end
-
--- Jump to a buffer's window (any tab), or re-show it in a right split.
+-- Show a Claude buffer: jump to its window if it's visible, else swap the
+-- current window to it (still no split).
 local function focus_buf(buf)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then
     return
@@ -283,7 +286,7 @@ local function focus_buf(buf)
   if #wins > 0 then
     vim.api.nvim_set_current_win(wins[1])
   else
-    vim.cmd("vertical sbuffer " .. buf)
+    vim.api.nvim_set_current_buf(buf)
   end
   vim.cmd("startinsert")
 end
@@ -303,23 +306,25 @@ end
 -- Actions
 ---------------------------------------------------------------------------
 
-function M.toggle()
-  Snacks.terminal.toggle("claude", { cwd = vim.fn.getcwd(), win = claude_win() })
+-- Open Claude for the current project, reusing its buffer if one is already
+-- open here, otherwise a fresh one.
+function M.open()
+  local cwd = vim.fn.getcwd()
+  for _, b in ipairs(M.open_buffers()) do
+    if b.cwd == cwd then
+      return focus_buf(b.buf)
+    end
+  end
+  open_chat({ "claude" }, cwd)
 end
 
--- A brand-new session each time: a unique env var keeps Snacks from reusing
--- an existing panel, so you can run several Claude chats side by side.
+-- A brand-new chat buffer each time, for running several side by side.
 function M.new()
-  M._n = (M._n or 0) + 1
-  Snacks.terminal.open("claude", {
-    cwd = vim.fn.getcwd(),
-    env = { CLAUDE_NVIM_PANEL = tostring(M._n) },
-    win = claude_win(),
-  })
+  open_chat({ "claude" })
 end
 
 function M.continue()
-  open_terminal({ "claude", "--continue" })
+  open_chat({ "claude", "--continue" })
 end
 
 -- Resume a session, without ever duplicating a live one.
@@ -341,10 +346,10 @@ function M.resume(item)
     if choice == 0 or choice == 3 then
       return
     elseif choice == 1 then
-      return open_terminal({ "claude", "--resume", item.id, "--fork-session" }, item.cwd)
+      return open_chat({ "claude", "--resume", item.id, "--fork-session" }, item.cwd)
     end
   end
-  open_terminal({ "claude", "--resume", item.id }, item.cwd)
+  open_chat({ "claude", "--resume", item.id }, item.cwd)
 end
 
 -- Jump between Claude panels open in THIS nvim (the ones you can navigate to).
@@ -361,13 +366,13 @@ function M.live()
   end
   if #items == 0 then
     return vim.notify(
-      "No Claude panels open in this nvim yet.\nStart one with <leader>an, or resume one with <leader>as.",
+      "No Claude chats open in this nvim yet.\nStart one with <leader>an, or resume one with <leader>as.",
       vim.log.levels.INFO,
       { title = "Claude" }
     )
   end
   Snacks.picker.pick({
-    title = "Live Claude panels (this nvim)",
+    title = "Claude chats (this nvim)",
     items = items,
     format = function(item)
       return {
@@ -476,7 +481,7 @@ function M.setup()
   })
 
   local map = vim.keymap.set
-  map("n", "<leader>ai", M.toggle, { desc = "Cl[a]ude: toggle panel" })
+  map("n", "<leader>ai", M.open, { desc = "Cl[a]ude: open here" })
   map("n", "<leader>an", M.new, { desc = "Cl[a]ude: [n]ew session" })
   map("n", "<leader>ac", M.continue, { desc = "Cl[a]ude: [c]ontinue last" })
   map("n", "<leader>as", M.sessions, { desc = "Cl[a]ude: all [s]essions" })
