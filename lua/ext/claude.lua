@@ -279,8 +279,23 @@ end
 
 -- Open `cmd` as a terminal in a NEW buffer in the current window — no split,
 -- so Claude chats are just buffers you switch between.
+-- Where a new chat should start: the folder you're browsing in oil if that's
+-- the current buffer (its getcwd() is unrelated to what you're viewing),
+-- otherwise Neovim's cwd.
+local function current_dir()
+  if vim.bo.filetype == "oil" then
+    local ok, dir = pcall(function()
+      return require("oil").get_current_dir()
+    end)
+    if ok and dir then
+      return (dir:gsub("/+$", "")) -- strip trailing slash so :t gives the name
+    end
+  end
+  return vim.fn.getcwd()
+end
+
 local function open_chat(cmd, cwd)
-  cwd = cwd or vim.fn.getcwd()
+  cwd = cwd or current_dir()
   vim.cmd("enew")
   local buf = vim.api.nvim_get_current_buf()
   vim.fn.jobstart(cmd, { term = true, cwd = cwd })
